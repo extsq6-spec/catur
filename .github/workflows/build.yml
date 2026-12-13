@@ -54,3 +54,187 @@ jobs:
           import android.os.Bundle;
           import android.view.Gravity;
           import android.widget.*;
+          import java.io.*;
+          import java.util.*;
+          import java.util.concurrent.*;
+
+          public class MainActivity extends Activity {
+            final ExecutorService worker = Executors.newSingleThreadExecutor();
+            final TextView[] cells = new TextView[64];
+            final List<String> moves = new ArrayList<>();
+            List<String> legal = new ArrayList<>();
+            String board = "", selected = null;
+            boolean busy = true;
+            int level = 5;
+            TextView status;
+            BufferedReader in;
+            PrintWriter out;
+            Process engine;
+
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout root = new LinearLayout(this);
+              root.setOrientation(LinearLayout.VERTICAL);
+              root.setGravity(Gravity.CENTER);
+              status = new TextView(this);
+              status.setTextSize(18);
+              status.setGravity(Gravity.CENTER);
+              status.setPadding(0, 0, 0, 24);
+              root.addView(status);
+              GridLayout grid = new GridLayout(this);
+              grid.setColumnCount(8);
+              int size = getResources().getDisplayMetrics().widthPixels / 8;
+              for (int i = 0; i < 64; i++) {
+                final int n = i;
+                TextView c = new TextView(this);
+                c.setGravity(Gravity.CENTER);
+                c.setTextSize(0, size * 0.72f);
+                c.setIncludeFontPadding(false);
+                c.setOnClickListener(v -> tap(n));
+                cells[i] = c;
+                grid.addView(c, new ViewGroup.LayoutParams(size, size));
+              }
+              root.addView(grid);
+              LinearLayout bar = new LinearLayout(this);
+              bar.setGravity(Gravity.CENTER);
+              Button fresh = new Button(this), undo = new Button(this), lv = new Button(this);
+              fresh.setText("Baru");
+              undo.setText("Batal");
+              lv.setText("Level " + level);
+              fresh.setOnClickListener(v -> { if (!busy) { moves.clear(); refresh(); } });
+              undo.setOnClickListener(v -> {
+                if (busy || moves.isEmpty()) return;
+                int drop = moves.size() % 2 == 0 ? 2 : 1;
+                while (drop-- > 0) moves.remove(moves.size() - 1);
+                refresh();
+              });
+              lv.setOnClickListener(v -> { if (!busy) { level = (level + 5) % 25; lv.setText("Level " + level); } });
+              bar.addView(fresh); bar.addView(undo); bar.addView(lv);
+              root.addView(bar);
+              setContentView(root);
+              worker.execute(() -> {
+                try {
+                  engine = new ProcessBuilder(getApplicationInfo().nativeLibraryDir + "/libstockfish.so")
+                      .redirectErrorStream(true).start();
+                  in = new BufferedReader(new InputStreamReader(engine.getInputStream()));
+                  out = new PrintWriter(engine.getOutputStream(), true);
+                  out.println("uci");
+                  until("uciok");
+                  runOnUiThread(this::refresh);
+                } catch (Exception e) { fail(e); }
+              });
+            }
+
+            List<String> until(String prefix) throws IOException {
+              List<String> lines = new ArrayList<>();
+              String s;
+              while ((s = in.readLine()) != null) {
+                lines.add(s);
+                if (s.startsWith(prefix)) return lines;
+              }
+              throw new IOException("engine berhenti");
+            }
+
+            void fail(Exception e) { runOnUiThread(() -> status.setText("Error: " + e.getMessage())); }
+
+            void refresh() {
+              busy = true;
+              selected = null;
+              final List<String> snapshot = new ArrayList<>(moves);
+              final int skill = level;
+              worker.execute(() -> {
+                try {
+                  out.println("position startpos" + (snapshot.isEmpty() ? "" : " moves " + String.join(" ", snapshot)));
+                  out.println("d");
+                  String fen = "", checkers = "";
+                  for (String s : until("Checkers:")) {
+                    if (s.startsWith("Fen: ")) fen = s.substring(5);
+                    if (s.startsWith("Checkers:")) checkers = s.substring(9).trim();
+                  }
+                  out.println("go perft 1");
+                  List<String> found = new ArrayList<>();
+                  for (String s : until("Nodes searched"))
+                    if (s.matches("[a-h][1-8][a-h][1-8][qrbn]?: \\d+")) found.add(s.split(":")[0]);
+                  final String f = fen;
+                  final boolean check = !checkers.isEmpty();
+                  final boolean engineTurn = snapshot.size() % 2 == 1;
+                  final boolean draw = Integer.parseInt(f.split(" ")[4]) >= 100;
+                  final boolean over = found.isEmpty() || draw;
+                  runOnUiThread(() -> {
+                    board = f.split(" ")[0];
+                    legal = found;
+                    draw();
+                    if (over) status.setText(found.isEmpty() && check
+                        ? (engineTurn ? "Skakmat, kamu menang!" : "Skakmat, Stockfish menang") : "Remis");
+                    else status.setText(engineTurn ? "Stockfish berpikir..." : check ? "Skak! Giliranmu" : "Giliranmu (putih)");
+                    busy = !over && engineTurn;
+                  });
+                  if (over || !engineTurn) return;
+                  out.println("setoption name Skill Level value " + skill);
+                  out.println("go movetime 800");
+                  List<String> res = until("bestmove");
+                  String best = res.get(res.size() - 1).split(" ")[1];
+                  runOnUiThread(() -> { moves.add(best); refresh(); });
+                } catch (Exception e) { fail(e); }
+              });
+            }
+
+            String name(int i) { return "" + (char) ('a' + i % 8) + (8 - i / 8); }
+
+            void tap(int i) {
+              if (busy) return;
+              String sq = name(i);
+              if (selected != null) {
+                for (String m : legal)
+                  if (m.startsWith(selected + sq)) {
+                    moves.add(m.length() == 5 ? selected + sq + "q" : m);
+                    refresh();
+                    return;
+                  }
+              }
+              selected = sq;
+              draw();
+            }
+
+            void draw() {
+              String flat = board.replace("/", "");
+              for (int d = 1; d <= 8; d++) flat = flat.replace("" + d, "........".substring(0, d));
+              for (int i = 0; i < 64; i++) {
+                char p = flat.charAt(i);
+                int k = "pnbrqk".indexOf(Character.toLowerCase(p));
+                cells[i].setText(k < 0 ? "" : "\u265F\u265E\u265D\u265C\u265B\u265A".charAt(k) + "\uFE0E");
+                boolean white = Character.isUpperCase(p);
+                cells[i].setTextColor(white ? 0xFFFFFFFF : 0xFF000000);
+                cells[i].setShadowLayer(4, 0, 0, white ? 0xFF000000 : 0xFFFFFFFF);
+                int color = (i / 8 + i % 8) % 2 == 0 ? 0xFFDCE3D5 : 0xFF5F8266;
+                if (selected != null) {
+                  if (name(i).equals(selected)) color = 0xFFE8C547;
+                  for (String m : legal) if (m.startsWith(selected + name(i))) color = 0xFF8FB8DE;
+                }
+                cells[i].setBackgroundColor(color);
+              }
+            }
+
+            @Override protected void onDestroy() {
+              if (engine != null) engine.destroy();
+              worker.shutdownNow();
+              super.onDestroy();
+            }
+          }
+          EOF
+          sed -i 's/^import android.view.Gravity;/import android.view.Gravity;\nimport android.view.ViewGroup;/' app/src/main/java/id/catur/MainActivity.java
+
+      - name: Unduh Stockfish 18
+        run: |
+          curl -fL -o sf.tar https://github.com/official-stockfish/Stockfish/releases/download/sf_18/stockfish-android-armv8.tar
+          mkdir sf && tar -xf sf.tar -C sf
+          cp "$(find sf -type f -name 'stockfish-android-armv8' | head -n1)" app/src/main/jniLibs/arm64-v8a/libstockfish.so
+
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: catur-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          
